@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -97,6 +98,7 @@ private:
 
   std::unordered_map<uint64_t, RaftServiceStub> peers_;
   std::unique_ptr<Server> server_;
+  std::unordered_map<uint64_t, std::promise<ApplyResult>> sync_waiters_;
 
   std::thread election_timer_thread_;
 };

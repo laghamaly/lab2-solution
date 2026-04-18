@@ -1,9 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
+#include <future>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include <grpcpp/grpcpp.h>
 
@@ -13,96 +16,215 @@
 
 namespace kv {
 
+// op_type constants
+static constexpr uint8_t OP_PUT    = 0;
+static constexpr uint8_t OP_GET    = 1;
+static constexpr uint8_t OP_APPEND = 2;
+
+struct Op {
+  uint8_t     type;
+  uint64_t    client_id;
+  uint64_t    seq_num;
+  std::string key;
+  std::string value;
+};
+
+inline std::string serialize(uint8_t type, uint64_t client_id, uint64_t seq_num,
+                              const std::string &key, const std::string &value) {
+  std::string out;
+  out.reserve(1 + 8 + 8 + 4 + key.size() + 4 + value.size());
+
+  out.push_back(static_cast<char>(type));
+
+  auto write64 = [&](uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
+  };
+  auto write32 = [&](uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>(v >> (8 * i)));
+  };
+
+  write64(client_id);
+  write64(seq_num);
+  write32(static_cast<uint32_t>(key.size()));
+  out.append(key);
+  write32(static_cast<uint32_t>(value.size()));
+  out.append(value);
+  return out;
+}
+
+inline Op deserialize(const std::string &data) {
+  Op op{};
+  const uint8_t *p = reinterpret_cast<const uint8_t *>(data.data());
+
+  auto read64 = [&]() -> uint64_t {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= (uint64_t(*p++) << (8 * i));
+    return v;
+  };
+  auto read32 = [&]() -> uint32_t {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) v |= (uint32_t(*p++) << (8 * i));
+    return v;
+  };
+
+  op.type      = *p++;
+  op.client_id = read64();
+  op.seq_num   = read64();
+
+  uint32_t klen = read32();
+  op.key.assign(reinterpret_cast<const char *>(p), klen);
+  p += klen;
+
+  uint32_t vlen = read32();
+  op.value.assign(reinterpret_cast<const char *>(p), vlen);
+  return op;
+}
+
 class KvServer : public kvpb::KvService::Service {
 public:
   explicit KvServer(rafty::Raft &raft) : raft_(raft) {
-    // TODO (lab 3): initialize your data structures here.
-    // You may want to start background threads, set up condition variables, etc.
+    store_.reserve(256);
+    rifl_.reserve(64);
+    pending_.reserve(16);
   }
 
   ~KvServer() {
-    // TODO (lab 3): clean up any background threads.
+    std::lock_guard<std::mutex> lk(mtx_);
+    for (auto &[idx, op] : pending_)
+      op.promise.set_value({false, ""});
+    pending_.clear();
   }
 
-  // -----------------------------------------------------------------
-  // on_apply is called by the node wrapper each time Raft commits a
-  // log entry. The ApplyResult contains the index and data of the
-  // committed entry (the same string you passed to raft_.propose()).
-  //
-  // You should:
-  //   1. Deserialize the operation from result.data
-  //   2. Apply it to your in-memory key/value map
-  //   3. Handle RIFL duplicate detection
-  //   4. Notify the waiting RPC handler that its operation has committed
-  // -----------------------------------------------------------------
   void on_apply(const rafty::ApplyResult &result) {
-    // TODO (lab 3): implement this.
-    (void)result;
-  }
+    if (!result.valid) return;
 
-  // -----------------------------------------------------------------
-  // gRPC handlers for client operations.
-  //
-  // Each handler should:
-  //   1. Check if this node is the Raft leader (if not, return KV_NOTLEADER)
-  //   2. Serialize the operation into a string
-  //   3. Call raft_.propose(serialized_op) to submit to Raft
-  //   4. Wait for on_apply() to process the committed entry at the
-  //      returned index
-  //   5. Return the result to the client
-  //
-  // Use RIFL (client_id + seq_num) to detect and handle duplicate
-  // requests, just like Lab 0b.
-  // -----------------------------------------------------------------
+    Op op = deserialize(result.data);
+
+    std::string ret_val;
+    auto &entry = rifl_[op.client_id];
+    if (op.seq_num != 0 && entry.seq_num >= op.seq_num) {
+      ret_val = entry.value; // duplicate — return cached result
+    } else {
+      switch (op.type) {
+        case OP_PUT: {
+          store_[op.key] = op.value;
+          ret_val = "";
+          break;
+        }
+        case OP_GET: {
+          auto it = store_.find(op.key);
+          ret_val = (it != store_.end()) ? it->second : "";
+          break;
+        }
+        case OP_APPEND: {
+          store_[op.key] += op.value;
+          ret_val = "";
+          break;
+        }
+      }
+      entry.seq_num = op.seq_num;
+      entry.value   = ret_val;
+    }
+
+    std::lock_guard<std::mutex> lk(mtx_);
+    auto it = pending_.find(result.index);
+    if (it != pending_.end()) {
+      bool match = (it->second.client_id == op.client_id &&
+                    it->second.seq_num   == op.seq_num);
+      it->second.promise.set_value({match, match ? ret_val : ""});
+      pending_.erase(it);
+    }
+  }
 
   grpc::Status Put(grpc::ServerContext *context,
                    const kvpb::PutRequest *request,
                    kvpb::KvResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+    auto pr = raft_.propose(
+        serialize(OP_PUT, request->client_id(), request->seq_num(),
+                  request->key(), request->value()));
+    if (!pr.is_leader) {
+      response->set_status(kvpb::KV_NOTLEADER);
+      return grpc::Status::OK;
+    }
+
+    auto [ok, _] = wait_for_apply(pr.index, request->client_id(), request->seq_num());
+    response->set_status(ok ? kvpb::KV_SUCCESS : kvpb::KV_TIMEOUT);
     return grpc::Status::OK;
   }
 
   grpc::Status Get(grpc::ServerContext *context,
                    const kvpb::GetRequest *request,
                    kvpb::GetResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+    auto pr = raft_.propose(
+        serialize(OP_GET, request->client_id(), request->seq_num(),
+                  request->key(), ""));
+    if (!pr.is_leader) {
+      response->set_status(kvpb::KV_NOTLEADER);
+      return grpc::Status::OK;
+    }
+
+    auto [ok, value] = wait_for_apply(pr.index, request->client_id(), request->seq_num());
+    if (ok) {
+      response->set_status(kvpb::KV_SUCCESS);
+      response->set_value(value);
+    } else {
+      response->set_status(kvpb::KV_TIMEOUT);
+    }
     return grpc::Status::OK;
   }
 
   grpc::Status Append(grpc::ServerContext *context,
                       const kvpb::AppendRequest *request,
                       kvpb::KvResponse *response) override {
-    // TODO (lab 3): implement
     (void)context;
-    (void)request;
-    response->set_status(kvpb::KV_TIMEOUT);
+    auto pr = raft_.propose(
+        serialize(OP_APPEND, request->client_id(), request->seq_num(),
+                  request->key(), request->value()));
+    if (!pr.is_leader) {
+      response->set_status(kvpb::KV_NOTLEADER);
+      return grpc::Status::OK;
+    }
+
+    auto [ok, _] = wait_for_apply(pr.index, request->client_id(), request->seq_num());
+    response->set_status(ok ? kvpb::KV_SUCCESS : kvpb::KV_TIMEOUT);
     return grpc::Status::OK;
   }
 
 private:
+  std::pair<bool, std::string> wait_for_apply(uint64_t index,
+                                               uint64_t client_id,
+                                               uint64_t seq_num) {
+    std::promise<std::pair<bool, std::string>> p;
+    auto f = p.get_future();
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      pending_[index] = PendingOp{std::move(p), client_id, seq_num};
+    }
+
+    if (f.wait_for(std::chrono::seconds(2)) == std::future_status::timeout) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      pending_.erase(index);
+      return {false, ""};
+    }
+    return f.get();
+  }
+
   rafty::Raft &raft_;
 
-  // TODO (lab 3): add your state here. Consider:
-  //
-  // - std::unordered_map<std::string, std::string> store_;
-  //       The in-memory key/value map.
-  //
-  // - RIFL tables: track (client_id -> highest seq_num) and cache the
-  //   response for the last operation per client, so that duplicate
-  //   requests return the cached result instead of re-executing.
-  //
-  // - A notification mechanism (e.g., std::condition_variable or
-  //   std::promise/std::future per pending request) so that RPC handler
-  //   threads can wait for their specific log entry to be committed
-  //   and applied via on_apply().
-  //
-  // - std::mutex for protecting shared state.
+  std::unordered_map<std::string, std::string> store_;
+
+  struct RiflEntry { uint64_t seq_num; std::string value; };
+  std::unordered_map<uint64_t, RiflEntry> rifl_;
+
+  struct PendingOp {
+    std::promise<std::pair<bool, std::string>> promise;
+    uint64_t client_id;
+    uint64_t seq_num;
+  };
+  std::unordered_map<uint64_t, PendingOp> pending_;
+  std::mutex mtx_;
 };
 
 } // namespace kv

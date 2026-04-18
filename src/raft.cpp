@@ -379,7 +379,23 @@ namespace rafty
 
   ProposalResult Raft::propose_sync(const std::string &data)
   {
-    // TODO: lab 3
+    ProposalResult result = propose(data);
+    if (!result.is_leader) return result;
+
+    std::promise<ApplyResult> p;
+    auto f = p.get_future();
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      if (last_applied_ >= result.index) return result;
+      sync_waiters_[result.index] = std::move(p);
+    }
+
+    if (f.wait_for(std::chrono::seconds(2)) == std::future_status::timeout) {
+      std::lock_guard<std::mutex> lk(mtx_);
+      sync_waiters_.erase(result.index);
+      return ProposalResult{result.index, result.term, false};
+    }
+    return result;
   }
 
   // TODO: add more functions if desired.

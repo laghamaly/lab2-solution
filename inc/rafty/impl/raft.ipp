@@ -90,6 +90,11 @@ Raft::create_context(uint64_t to) const {
 
 inline void Raft::apply(const ApplyResult &result) {
   this->ready_queue.enqueue(result);
+  auto it = sync_waiters_.find(result.index);
+  if (it != sync_waiters_.end()) {
+    it->second.set_value(result);
+    sync_waiters_.erase(it);
+  }
 }
 
 } // namespace rafty
